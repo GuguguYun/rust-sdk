@@ -383,6 +383,9 @@ pub struct LocalSessionWorker {
     id: SessionId,
     next_http_request_id: HttpRequestId,
     tx_router: HashMap<HttpRequestId, HttpRequestWise>,
+    /// Completed request-wise channels in the order they completed, so the
+    /// ones past `completed_cache_ttl` are found without scanning `tx_router`.
+    completed: VecDeque<(Instant, HttpRequestId)>,
     resource_router: HashMap<ResourceKey, HttpRequestId>,
     common: CachedTx,
     /// Shadow senders for secondary SSE streams (e.g. from POST EventSource
@@ -456,7 +459,9 @@ impl LocalSessionWorker {
         };
         tracing::debug!(http_request_id, "close http request wise channel");
         let resources: Vec<_> = channel.resources.drain().collect();
-        channel.completed_at = Some(Instant::now());
+        let completed_at = Instant::now();
+        channel.completed_at = Some(completed_at);
+        self.completed.push_back((completed_at, http_request_id));
         // Close the sender so the client's SSE stream ends,
         // but keep the entry so the cache is available for
         // late resume requests.
@@ -536,16 +541,26 @@ impl LocalSessionWorker {
     }
     fn evict_expired_channels(&mut self) {
         let ttl = self.session_config.completed_cache_ttl;
-        self.tx_router
-            .retain(|_, rw| rw.completed_at.is_none_or(|at| at.elapsed() < ttl));
+        while let Some(&(completed_at, http_request_id)) = self.completed.front() {
+            if completed_at.elapsed() < ttl {
+                break;
+            }
+            self.completed.pop_front();
+            // Skip a channel that was removed, or completed again, since.
+            if self
+                .tx_router
+                .get(&http_request_id)
+                .is_some_and(|rw| rw.completed_at == Some(completed_at))
+            {
+                self.tx_router.remove(&http_request_id);
+            }
+        }
     }
     fn next_completed_eviction_deadline(&self) -> Option<Instant> {
         let ttl = self.session_config.completed_cache_ttl;
-        self.tx_router
-            .values()
-            .filter_map(|rw| rw.completed_at)
-            .filter_map(|at| at.checked_add(ttl))
-            .min()
+        self.completed
+            .front()
+            .and_then(|(completed_at, _)| completed_at.checked_add(ttl))
     }
     fn next_http_request_id(&mut self) -> HttpRequestId {
         let id = self.next_http_request_id;
@@ -1439,6 +1454,7 @@ fn create_local_session_with_event_store(
         next_http_request_id: 0,
         id,
         tx_router: HashMap::new(),
+        completed: VecDeque::new(),
         resource_router: HashMap::new(),
         common,
         shadow_txs: Vec::new(),
@@ -1715,6 +1731,65 @@ mod completed_channel_resume_tests {
             .unwrap_err();
         assert!(matches!(err, SessionError::ChannelClosed(Some(0))));
         assert!(worker.tx_router.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn completed_channels_expire_in_completion_order() {
+        let ttl = Duration::from_secs(30);
+        let config = SessionConfig {
+            completed_cache_ttl: ttl,
+            sse_retry: None,
+            ..SessionConfig::default()
+        };
+        let (_handle, mut worker) = create_local_session("test-session", config);
+        let start = Instant::now();
+        let mut receivers = Vec::new();
+        // Complete channels 0, 1 and 2 at 0 s, 10 s and 20 s.
+        for n in 0..3 {
+            let receiver = worker.establish_request_wise_channel().await.unwrap();
+            let req_id = RequestId::Number(n);
+            worker.register_resource(
+                ResourceKey::McpRequestId(req_id.clone()),
+                receiver.http_request_id.unwrap(),
+            );
+            worker
+                .handle_server_message(ServerJsonRpcMessage::response(
+                    ServerResult::EmptyResult(EmptyResult {}),
+                    req_id,
+                ))
+                .await
+                .unwrap();
+            receivers.push(receiver);
+            tokio::time::advance(Duration::from_secs(10)).await;
+        }
+        let channels = |worker: &LocalSessionWorker| {
+            let mut ids: Vec<_> = worker.tx_router.keys().copied().collect();
+            ids.sort_unstable();
+            ids
+        };
+
+        worker.evict_expired_channels();
+        assert_eq!(channels(&worker), [1, 2]);
+        assert_eq!(
+            worker.next_completed_eviction_deadline(),
+            Some(start + Duration::from_secs(40))
+        );
+
+        // A channel closed before its TTL does not disturb the others.
+        worker.tx_router.remove(&1);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        worker.evict_expired_channels();
+        assert_eq!(channels(&worker), [2]);
+        assert_eq!(
+            worker.next_completed_eviction_deadline(),
+            Some(start + Duration::from_secs(50))
+        );
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        worker.evict_expired_channels();
+        assert!(worker.tx_router.is_empty());
+        assert!(worker.completed.is_empty());
+        assert_eq!(worker.next_completed_eviction_deadline(), None);
     }
 
     struct DropDetector(Arc<std::sync::atomic::AtomicBool>);
