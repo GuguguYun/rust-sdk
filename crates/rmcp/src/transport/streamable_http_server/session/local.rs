@@ -1744,22 +1744,23 @@ mod completed_channel_resume_tests {
         let (_handle, mut worker) = create_local_session("test-session", config);
         let start = Instant::now();
         let mut receivers = Vec::new();
-        // Complete channels 0, 1 and 2 at 0 s, 10 s and 20 s.
         for n in 0..3 {
             let receiver = worker.establish_request_wise_channel().await.unwrap();
-            let req_id = RequestId::Number(n);
             worker.register_resource(
-                ResourceKey::McpRequestId(req_id.clone()),
+                ResourceKey::McpRequestId(RequestId::Number(n)),
                 receiver.http_request_id.unwrap(),
             );
+            receivers.push(receiver);
+        }
+        // Complete channels 2, 0 and 1, in that order, at 0 s, 10 s and 20 s.
+        for n in [2, 0, 1] {
             worker
                 .handle_server_message(ServerJsonRpcMessage::response(
                     ServerResult::EmptyResult(EmptyResult {}),
-                    req_id,
+                    RequestId::Number(n),
                 ))
                 .await
                 .unwrap();
-            receivers.push(receiver);
             tokio::time::advance(Duration::from_secs(10)).await;
         }
         let channels = |worker: &LocalSessionWorker| {
@@ -1769,17 +1770,17 @@ mod completed_channel_resume_tests {
         };
 
         worker.evict_expired_channels();
-        assert_eq!(channels(&worker), [1, 2]);
+        assert_eq!(channels(&worker), [0, 1]);
         assert_eq!(
             worker.next_completed_eviction_deadline(),
             Some(start + Duration::from_secs(40))
         );
 
         // A channel closed before its TTL does not disturb the others.
-        worker.tx_router.remove(&1);
+        worker.tx_router.remove(&0);
         tokio::time::advance(Duration::from_secs(10)).await;
         worker.evict_expired_channels();
-        assert_eq!(channels(&worker), [2]);
+        assert_eq!(channels(&worker), [1]);
         assert_eq!(
             worker.next_completed_eviction_deadline(),
             Some(start + Duration::from_secs(50))
