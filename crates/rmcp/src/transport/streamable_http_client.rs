@@ -39,7 +39,14 @@ use crate::{
 };
 
 type BoxedSseStream = BoxStream<'static, Result<Sse, SseError>>;
-type SseTaskResult<E> = (Option<RequestId>, Result<(), StreamableHttpError<E>>);
+/// The stream an SSE task read.
+enum SseTaskStream {
+    /// The standalone GET stream of the session.
+    Standalone,
+    /// The response stream of a POST, with the ID of the request it carried.
+    Response(Option<RequestId>),
+}
+type SseTaskResult<E> = (SseTaskStream, Result<(), StreamableHttpError<E>>);
 const SESSION_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn build_request_headers(
@@ -1092,7 +1099,7 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
                     Err(error)
                 }
             };
-            (None, result)
+            (SseTaskStream::Standalone, result)
         });
     }
 
@@ -1332,12 +1339,15 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
             RecoveryTimeout,
             ServerMessage(ServerJsonRpcMessage),
             StreamResult {
-                request_id: Option<RequestId>,
+                stream: SseTaskStream,
                 result: Result<(), StreamableHttpError<C::Error>>,
             },
         }
         let mut streams = tokio::task::JoinSet::new();
         let mut pending_stream_response_ids = HashSet::new();
+        // Requests answered with 202 Accepted. Only the standalone stream carries their responses.
+        let mut accepted_request_ids = HashSet::<RequestId>::new();
+        let mut standalone_stream_open = false;
         let mut request_stream_cancellations =
             HashMap::<RequestId, Arc<RequestCancellationRegistration>>::new();
         let mut posts = FuturesUnordered::<BoxFuture<'static, PostResult<C>>>::new();
@@ -1363,6 +1373,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                 sse_worker_tx.clone(),
                 transport_task_ct.clone(),
             );
+            standalone_stream_open = true;
         }
         // Each POST uses the session and headers chosen when it starts.
         // Only this loop updates the current session and protocol version.
@@ -1400,6 +1411,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                     Ok((new_session_id, new_version, new_headers)) => {
                         streams.abort_all();
                         while streams.join_next().await.is_some() {}
+                        standalone_stream_open = false;
                         request_stream_cancellations.clear();
                         Self::drain_queued_stream_messages(
                             &mut sse_worker_rx,
@@ -1428,6 +1440,8 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                         // Do not send controls queued during recovery to the new session.
                         context.advance_control_generation();
                         session_cancellation = CancellationToken::new();
+                        // Accepted requests were failed above; retries have not been sent yet.
+                        accepted_request_ids.clear();
                         if let Some(session_id) =
                             session_id_for_version(session_id.as_ref(), &negotiated_version)
                         {
@@ -1440,6 +1454,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                                 sse_worker_tx.clone(),
                                 transport_task_ct.clone(),
                             );
+                            standalone_stream_open = true;
                         }
                         retrying_recovery = !recovery_posts.is_empty();
                     }
@@ -1536,11 +1551,9 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                 },
                 terminated_stream = streams.join_next(), if !streams.is_empty() => {
                     match terminated_stream {
-                        Some(Ok((request_id, result))) => {
-                            Event::StreamResult { request_id, result }
-                        }
+                        Some(Ok((stream, result))) => Event::StreamResult { stream, result },
                         Some(Err(error)) => Event::StreamResult {
-                            request_id: None,
+                            stream: SseTaskStream::Response(None),
                             result: Err(StreamableHttpError::TokioJoinError(error)),
                         },
                         None => continue,
@@ -1798,10 +1811,24 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                     );
                     let send_result = match response {
                         Err(e) => Err(e),
-                        Ok(StreamableHttpPostResponse::Accepted) => {
-                            tracing::trace!("client message accepted");
-                            Ok(())
-                        }
+                        Ok(StreamableHttpPostResponse::Accepted) => match &request_id {
+                            Some(id) if !standalone_stream_open => {
+                                pending_stream_response_ids.remove(id);
+                                Err(StreamableHttpError::UnexpectedServerResponse(
+                                    "request answered with 202 Accepted, but no standalone SSE stream is open to deliver its response".into(),
+                                ))
+                            }
+                            Some(id) => {
+                                let pending = &pending_stream_response_ids;
+                                accepted_request_ids.retain(|accepted| pending.contains(accepted));
+                                accepted_request_ids.insert(id.clone());
+                                Ok(())
+                            }
+                            None => {
+                                tracing::trace!("client message accepted");
+                                Ok(())
+                            }
+                        },
                         Ok(StreamableHttpPostResponse::Json(message, ..)) => {
                             Self::forward_server_message(
                                 &mut context,
@@ -1858,7 +1885,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                                     uses_modern_http,
                                 )
                                 .await;
-                                (stream_request_id, result)
+                                (SseTaskStream::Response(stream_request_id), result)
                             });
                             tracing::trace!("got new sse stream");
                             Ok(())
@@ -1880,6 +1907,7 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                                 sse_worker_tx.clone(),
                                 transport_task_ct.clone(),
                             );
+                            standalone_stream_open = true;
                         }
                         awaiting_fallback_initialized = false;
                     }
@@ -1904,10 +1932,34 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                         break 'main_loop Err(e);
                     }
                 }
-                Event::StreamResult { request_id, result } => {
+                Event::StreamResult { stream, result } => {
                     let session_expired =
                         matches!(&result, Err(StreamableHttpError::SessionExpired));
-                    if let Some(request_id) = request_id {
+                    if let SseTaskStream::Standalone = stream {
+                        standalone_stream_open = false;
+                        Self::drain_queued_stream_messages(
+                            &mut sse_worker_rx,
+                            &mut context,
+                            &mut pending_stream_response_ids,
+                            &mut tool_header_cache,
+                            &negotiated_version,
+                        )
+                        .await?;
+                        // No other stream carries the responses to accepted requests.
+                        for request_id in accepted_request_ids.drain() {
+                            if pending_stream_response_ids.remove(&request_id) {
+                                context
+                                    .send_to_handler(ServerJsonRpcMessage::error(
+                                        ErrorData::transport_closed(
+                                            "streamable HTTP standalone stream closed before the response to an accepted request",
+                                        ),
+                                        Some(request_id),
+                                    ))
+                                    .await?;
+                            }
+                        }
+                    }
+                    if let SseTaskStream::Response(Some(request_id)) = stream {
                         Self::drain_queued_stream_messages(
                             &mut sse_worker_rx,
                             &mut context,
